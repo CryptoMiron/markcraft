@@ -273,7 +273,8 @@ impl Theme {
         let active = blend(&self.background, &self.foreground, 0.20);
         let (bg, fg, accent) = (&self.background, &self.foreground, &self.accent);
         format!(
-            "messagedialog, messagedialog.background {{ background-color: {bg}; color: {fg}; }}\
+            "window.background {{ background-color: {bg}; color: {fg}; }}\
+messagedialog, messagedialog.background {{ background-color: {bg}; color: {fg}; }}\
 messagedialog label {{ color: {fg}; }}\
 messagedialog headerbar, messagedialog .titlebar {{\
  background-color: {bg}; color: {fg}; border-bottom: 1px solid {border}; box-shadow: none; }}\
@@ -335,6 +336,11 @@ thread_local! {
 /// остаются в Adwaita и выглядят чужим окном. Провайдер один на процесс,
 /// при смене темы ему загружается новый CSS.
 pub fn apply_gtk(theme: &Theme) {
+    // Системная GTK-тема может быть светлой, пока Omarchy тёмная: без этого
+    // заголовок окна и фоны GTK до отрисовки страницы мигают светлым.
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(theme.dark);
+    }
     let css = theme.gtk_css();
     GTK_PROVIDER.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -507,6 +513,7 @@ bright_foreground = "#c0caf5"
         theme.apply_colors(TOKYO);
         let css = theme.gtk_css();
         assert!(css.contains("messagedialog"), "{css}");
+        assert!(css.contains("window.background"), "{css}");
         assert!(css.contains(&theme.background), "{css}");
         assert!(css.contains(&theme.foreground), "{css}");
         assert!(css.contains(&theme.accent), "{css}");

@@ -21,10 +21,38 @@ use theme::Theme;
 
 const UI_HTML: &str = include_str!("../ui/built.html");
 
-/// Страница со словарём выбранного языка. Подстановка идёт до бандла:
-/// EditorView создаётся уже с переведёнными placeholder и phrases.
-fn page_html() -> String {
-    UI_HTML.replace("/*__I18N__*/", &i18n::js())
+/// Страница со словарём и палитрой. Тема вставляется в `<style id="mc-theme">`
+/// сразу, чтобы первый кадр был уже тёмным/светлым по Omarchy, а не белым
+/// до прихода `window.mc.theme(...)`. Подстановка идёт до бандла: EditorView
+/// создаётся с переведёнными placeholder и phrases.
+fn page_html(theme: &Theme) -> String {
+    UI_HTML
+        .replace("/*__I18N__*/", &i18n::js())
+        .replace("/*__THEME__*/", &page_css(theme))
+}
+
+/// CSS страницы: палитра, масштаб и ширина колонки. Один источник для
+/// первой вставки в HTML и для обновления темы через JS.
+fn page_css(theme: &Theme) -> String {
+    format!(
+        "{}\n.cm-editor .cm-scroller{{font-size:{}px}}\n.cm-editor .cm-content{{max-width:min({}px, 100%)}}",
+        theme.css(),
+        theme.scaled(16.0),
+        theme.column()
+    )
+}
+
+/// Нужно ли перезагружать страницу: от папки документа зависит база
+/// относительных картинок. На старте база уже стоит по файлу из argv,
+/// поэтому повторной загрузки нет.
+fn page_reload_needed(page_dir: Option<&Path>, file: &Path) -> bool {
+    page_dir != file.parent()
+}
+
+/// Цвет фона для GTK/WebView: до первой отрисовки страницы WebKit рисует
+/// свой белый фон, и окно мигает им при загрузке.
+fn theme_rgba(color: &str) -> gtk::gdk::RGBA {
+    gtk::gdk::RGBA::parse(color).unwrap_or_else(|_| gtk::gdk::RGBA::new(0.1, 0.1, 0.1, 1.0))
 }
 const AUTOSAVE: Duration = Duration::from_millis(1200);
 const DRAFT_EVERY: Duration = Duration::from_millis(300);
@@ -62,7 +90,11 @@ struct App {
     draft_key: RefCell<String>,
     /// Что показать, когда страница догрузилась: черновик важнее файла из argv.
     restore: RefCell<Option<draft::Draft>>,
-    initial: Option<PathBuf>,
+    /// Файл из argv, ещё не открытый. Забирается один раз в start():
+    /// иначе каждая перезагрузка страницы снова открывала бы его.
+    initial: RefCell<Option<PathBuf>>,
+    /// Папка, под которую загружена текущая страница (база картинок).
+    base_dir: RefCell<Option<PathBuf>>,
     /// Палитра и масштаб из Omarchy. Перечитывается при смене темы.
     theme: RefCell<Theme>,
     /// Мониторы каталога темы. Держим здесь: локальная переменная умерла бы
@@ -85,15 +117,13 @@ impl App {
     fn apply_theme(&self) {
         let theme = self.theme.borrow();
         theme::apply_gtk(&theme);
+        // Фон WebView до и между отрисовками страницы: иначе белая вспышка.
+        self.webview
+            .set_background_color(&theme_rgba(&theme.background));
+        let css = page_css(&theme);
         if std::env::var_os("MC_DEBUG").is_some() {
-            eprintln!("css: {}", theme.css());
+            eprintln!("css: {css}");
         }
-        let css = format!(
-            "{}\n.cm-editor .cm-scroller{{font-size:{}px}}\n.cm-editor .cm-content{{max-width:min({}px, 100%)}}",
-            theme.css(),
-            theme.scaled(16.0),
-            theme.column()
-        );
         self.webview.evaluate_javascript(
             &format!("window.mc && window.mc.theme({})", serde_json::json!(css)),
             None,
@@ -235,16 +265,26 @@ impl App {
     fn start(&self) {
         self.apply_theme();
         if let Some(draft) = self.restore.borrow_mut().take() {
-            if let Some(path) = &draft.path {
+            // Черновик важнее файла из argv: initial больше не нужен.
+            self.initial.borrow_mut().take();
+            let path = draft.path.clone();
+            if let Some(path) = &path {
                 self.adopt_path(path.clone());
             }
             self.doc.borrow_mut().set_text(&draft.text);
             self.recovered.set(true);
             self.dirty.set(true);
-            self.push();
+            // У восстановленного документа с путём база картинок могла
+            // ещё не стоять (окно без файла из argv) — тогда перезагружаем.
+            if path.is_some_and(|path| page_reload_needed(self.base_dir.borrow().as_deref(), &path))
+            {
+                self.reload_page();
+            } else {
+                self.push();
+            }
             return;
         }
-        if let Some(path) = self.initial.clone() {
+        if let Some(path) = self.initial.borrow_mut().take() {
             self.load(&path);
             return;
         }
@@ -364,12 +404,7 @@ impl App {
         match Doc::open(path) {
             Ok(doc) => {
                 let old_key = self.draft_key();
-                let same_dir = self
-                    .doc
-                    .borrow()
-                    .path()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    == path.parent().map(|d| d.to_path_buf());
+                let same_dir = !page_reload_needed(self.base_dir.borrow().as_deref(), path);
                 *self.doc.borrow_mut() = doc;
                 self.remember_path(path);
                 self.detached.set(false);
@@ -409,12 +444,15 @@ impl App {
 
     /// Перезагружает страницу с базой текущего документа и снова отдаёт текст.
     fn reload_page(&self) {
-        let base = self
+        let dir = self
             .doc
             .borrow()
             .path()
-            .and_then(|p| p.parent().map(base_uri));
-        self.webview.load_html(&page_html(), base.as_deref());
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        *self.base_dir.borrow_mut() = dir;
+        let base = self.base_dir.borrow().as_deref().map(base_uri);
+        let html = page_html(&self.theme.borrow());
+        self.webview.load_html(&html, base.as_deref());
     }
 
     /// Ctrl+= / Ctrl+- / Ctrl+0: 10% за шаг, 0 — сброс к масштабу рабочего стола.
@@ -793,6 +831,11 @@ fn build_window(
         Some(draft) if draft.path.is_none() => draft.key.clone(),
         _ => draft::untitled_key(),
     };
+    // База страницы известна заранее по файлу из argv: тогда старт открывает
+    // его без перезагрузки страницы (иначе белый кадр на каждый load_html).
+    let initial_base = initial
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
 
     let state = Rc::new(App {
         window: window.clone(),
@@ -807,7 +850,8 @@ fn build_window(
         draft_pending: Cell::new(false),
         draft_key: RefCell::new(draft_key),
         restore: RefCell::new(restore),
-        initial,
+        initial: RefCell::new(initial),
+        base_dir: RefCell::new(initial_base),
         alive: Cell::new(true),
         theme: RefCell::new(Theme::load()),
         monitors: RefCell::new(Vec::new()),
@@ -821,6 +865,7 @@ fn build_window(
     let slot: Rc<RefCell<Option<Rc<App>>>> = Rc::new(RefCell::new(Some(state.clone())));
 
     theme::apply_gtk(&state.theme.borrow());
+    webview.set_background_color(&theme_rgba(&state.theme.borrow().background));
 
     let sender = slot.clone();
     manager.connect_script_message_received(Some("ipc"), move |_, result| {
@@ -924,20 +969,11 @@ fn build_window(
 
     // Относительные картинки должны находиться рядом с документом.
     // Для безымянного черновика базы нет — картинки покажутся плейсхолдером.
-    let base = state
-        .doc
-        .borrow()
-        .path()
-        .and_then(|p| p.parent().map(base_uri))
-        .or_else(|| {
-            state
-                .initial
-                .as_ref()
-                .and_then(|p| p.parent().map(base_uri))
-        });
+    let base = state.base_dir.borrow().as_deref().map(base_uri);
 
     // `initial` уже переехал в состояние; для реестра берём путь оттуда.
-    if let Some(path) = state.initial.clone() {
+    let initial_path = state.initial.borrow().clone();
+    if let Some(path) = initial_path {
         let key = path.canonicalize().unwrap_or(path);
         open_files.borrow_mut().push((key, window.clone()));
     }
@@ -956,7 +992,8 @@ fn build_window(
     });
 
     window.add(&webview);
-    webview.load_html(&page_html(), base.as_deref());
+    let html = page_html(&state.theme.borrow());
+    webview.load_html(&html, base.as_deref());
     window.show_all();
     // Новое окно должно не только появиться, но и получить фокус: иначе
     // первый клик по нему уходит на активацию окна, а не в редактор, и
@@ -1142,5 +1179,44 @@ mod link_tests {
         assert!(is_doc(Path::new("notes.txt")));
         assert!(!is_doc(Path::new("pic.png")));
         assert!(!is_doc(Path::new("src/main.rs")));
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn first_paint_uses_theme_before_js() {
+        let theme = Theme::default();
+        let html = page_html(&theme);
+        assert!(
+            html.contains("<style id=\"mc-theme\">"),
+            "в шаблоне нет места под тему"
+        );
+        assert!(
+            !html.contains("/*__THEME__*/"),
+            "палитра не подставилась в HTML"
+        );
+        assert!(
+            html.contains(&theme.background),
+            "фона темы нет в первом кадре"
+        );
+        assert!(html.contains("window.mcI18n"), "словарь потерялся");
+    }
+
+    #[test]
+    fn same_directory_does_not_reload_page() {
+        let page = Path::new("/home/u/docs");
+        assert!(!page_reload_needed(
+            Some(page),
+            Path::new("/home/u/docs/a.md")
+        ));
+        assert!(page_reload_needed(
+            Some(page),
+            Path::new("/home/u/other/a.md")
+        ));
+        // Без базы (безымянное окно) первая загрузка файла ставит базу.
+        assert!(page_reload_needed(None, Path::new("/home/u/a.md")));
     }
 }

@@ -12,7 +12,7 @@ markdown». Так байтовая верность проверяется до
 2. `src/main.rs` — загрузка файла в webview, IPC `save` / `loaded`.
 3. `src/main.rs` — Ctrl+S, Ctrl+Shift+S (портал через `ashpd`), Ctrl+O.
 4. Заголовок окна со звёздочкой, диалог несохранённых изменений.
-5. `tests/roundtrip.rs` — фикстуры туда-обратно, `assert_eq!` байтов.
+5. `src/doc.rs` — тест `roundtrip_is_byte_exact`: фикстуры туда-обратно, `assert_eq!` байтов.
 ## Проверка
 
 ```sh

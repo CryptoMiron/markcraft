@@ -89,7 +89,7 @@
   `ui/images.js` с `imageAllowed(src)` (относительный путь, абсолютный путь,
   `file:`; всё со схемой и `//` — нет) + `ImageWidget` для запрещённых рисует
   плейсхолдер.
-  *Проверка:* `ui/images.test.js` — 11 expect в 4 тестах.
+  *Проверка:* `ui/images.test.js` — 12 expect в 4 тестах.
 
 - [x] **B2. Enter не продолжает список в блоке кода** (находка 6, Must fix). *2026-12-16.*
   `inVerbatim(state, pos, frontmatter)` в `ui/code-block.js` (FencedCode,

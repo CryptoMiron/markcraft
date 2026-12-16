@@ -218,7 +218,7 @@ Rust binary
 
 Rust injects the selected en/ru dictionary into the page before the editor bundle runs. There is no async runtime and no background service: one GApplication process and one GTK main loop own all windows.
 
-The host is written directly on `gtk-rs` + `webkit2gtk-rs` because wry's Linux backend supported only X11 at the time; MarkCraft is a native Wayland app. The decision is recorded in [`docs/CUTS.md`](docs/CUTS.md).
+The host is written directly on `gtk-rs` + `webkit2gtk-rs` because wry's Linux backend supported only X11 at the time; MarkCraft is a native Wayland app. The decision is recorded in [`docs/DECISIONS.md`](docs/DECISIONS.md), the fact about wry in [`docs/CUTS.md`](docs/CUTS.md).
 
 ---
 
@@ -235,7 +235,7 @@ State files under `$XDG_STATE_HOME/markcraft/`:
 
 | File | Contents |
 | --- | --- |
-| `draft` | Shared crash draft (JSON `{path, text}`); restored on the next launch |
+| `drafts/<key>.json` | Crash draft per document (JSON `{path, text}`); the key is a hash of the document path or an untitled window key; each window restores its own on the next launch |
 | `zoom` | Text zoom multiplier |
 | `window` | Last window width and height; position is left to the Wayland compositor |
 
@@ -258,8 +258,8 @@ The script runs:
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` — currently 29 Rust tests: byte-exact round trip over `fixtures/`, save, CRLF/BOM, draft, disk state, theme parsing and clamping, theme CSS, link resolution, i18n
-- `bun test ui/` — currently 71 UI tests: hotkeys by physical key, editing rules, link parsing, frontmatter, code-block boundaries, search and `replaceAll`, history
+- `cargo test` — currently 35 Rust tests: byte-exact round trip over `fixtures/`, save, CRLF/BOM, draft, disk state, theme parsing and clamping, theme CSS, link resolution, i18n
+- `bun test ui/` — currently 80 UI tests: hotkeys by physical key, editing rules, link parsing, frontmatter, code-block boundaries, image sources, search and `replaceAll`, history
 - `bin/bundle`, then fails if `ui/built.html` changed
 
 Rendering is checked by eye, not by golden HTML: a golden-HTML test would need updating on every refactor and would fail on a font change. The manual checklist lives in [`docs/PROCESS.md`](docs/PROCESS.md).
@@ -276,7 +276,7 @@ Before closing a release, open every fixture and save it without edits; `cmp` mu
 - WebKitGTK costs roughly 100 MB RSS. That is the price of a complete layout engine without Electron.
 - Text scaling is read at launch and when the theme changes; the portal signal is not watched live.
 - Fullscreen is left to Omarchy.
-- A hard kill can lose up to 300 ms of the last typing. The crash draft is one shared `draft` file, not one per window.
+- A hard kill can lose up to 300 ms of the last typing. Drafts are one file per window key under `drafts/`, so two windows never overwrite each other's text.
 
 ---
 
@@ -287,6 +287,7 @@ Before closing a release, open every fixture and save it without edits; `cmp` mu
 - [`docs/PROCESS.md`](docs/PROCESS.md) — how the project is built and checked
 - [`docs/CUTS.md`](docs/CUTS.md) — deliberate non-goals and known ceilings
 - [`docs/DECISIONS.md`](docs/DECISIONS.md) — decision log
+- [`docs/AUDIT-FIXES.md`](docs/AUDIT-FIXES.md) — audit fix plan, every item with its check
 - `docs/S*.md` — notes for each implementation slice
 
 ---

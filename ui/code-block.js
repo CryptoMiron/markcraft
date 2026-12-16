@@ -1,5 +1,7 @@
 /// Тело блока кода: узлы `CodeText` идут без ограды и без отступа
 /// отступного кода. Возвращает `{ text, first, last }` или null для пустого.
+import { syntaxTree } from '@codemirror/language'
+
 export function codeBody(doc, node) {
   let text = ''
   let first = -1
@@ -18,4 +20,14 @@ export function codeBody(doc, node) {
     first,
     last,
   }
+}
+
+/// Позиция внутри блока кода или шапки файла: там текст буквальный,
+/// и правила Markdown (продолжение списка, обёртки) к нему не применяются.
+export function inVerbatim(state, pos, frontmatter) {
+  if (frontmatter && pos >= frontmatter.from && pos <= frontmatter.to) return true
+  for (let node = syntaxTree(state).resolveInner(pos, -1); node; node = node.parent) {
+    if (node.name === 'FencedCode' || node.name === 'CodeBlock') return true
+  }
+  return false
 }

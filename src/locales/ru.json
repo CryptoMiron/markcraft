@@ -9,6 +9,7 @@
   "common.keep_mine": "_Оставить моё",
   "file.open": "Открыть",
   "file.save_as": "Сохранить как",
+  "file.all": "Все файлы",
   "file.untitled": "Без имени",
   "error.save": "Не удалось сохранить: {error}. Ctrl+Shift+S — сохранить под другим именем.",
   "error.utf8": "файл не в кодировке UTF-8",

@@ -5,11 +5,21 @@ use std::time::SystemTime;
 
 use crate::i18n::t;
 
+/// Каталог состояния XDG: `$XDG_STATE_HOME` или `~/.local/state`.
+/// Одно место для черновика, окна, масштаба и каталога темы.
+pub fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+}
+
 /// Перевод строки, которым файл был записан. Документ в памяти всегда LF.
 #[derive(Clone, Copy, PartialEq)]
 enum Eol {
     Lf,
     Crlf,
+    /// Классический Mac: перевод строки — один `\r`.
+    Cr,
 }
 
 /// Отпечаток файла на диске: время правки и размер. Хватает, чтобы заметить
@@ -68,12 +78,21 @@ impl Doc {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, t("error.utf8")))?;
 
         let crlf = raw.matches("\r\n").count();
+        let cr = raw.matches('\r').count() - crlf;
         let lf = raw.matches('\n').count() - crlf;
-        let eol = if crlf > lf { Eol::Crlf } else { Eol::Lf };
-        let text = if eol == Eol::Crlf {
-            raw.replace("\r\n", "\n")
+        let eol = if crlf > lf && crlf > cr {
+            Eol::Crlf
+        } else if cr > lf && cr > crlf {
+            Eol::Cr
         } else {
-            raw
+            Eol::Lf
+        };
+        let text = match eol {
+            Eol::Crlf => raw.replace("\r\n", "\n"),
+            // Смешанные переводы строк сводятся к преобладающему: иначе
+            // одиночный \r остался бы в тексте как символ.
+            Eol::Cr => raw.replace("\r\n", "\n").replace('\r', "\n"),
+            Eol::Lf => raw,
         };
 
         Ok(Self {
@@ -118,6 +137,7 @@ impl Doc {
         match self.eol {
             Eol::Lf => out.extend_from_slice(self.text.as_bytes()),
             Eol::Crlf => out.extend_from_slice(self.text.replace('\n', "\r\n").as_bytes()),
+            Eol::Cr => out.extend_from_slice(self.text.replace('\n', "\r").as_bytes()),
         }
         out
     }
@@ -175,54 +195,128 @@ impl Doc {
     }
 }
 
-/// Черновик, который переживает kill -9. Лежит рядом с чужими данными не должен:
-/// путь — `$XDG_STATE_HOME/markcraft/draft`, содержимое — JSON.
+/// Черновик, который переживает kill -9. Один файл на окно/документ:
+/// `$XDG_STATE_HOME/markcraft/drafts/<key>.json`. Ключ — хэш пути документа
+/// или отдельный ключ безымянного окна, поэтому окна не затирают друг друга.
 pub mod draft {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     pub struct Draft {
+        /// Ключ файла черновика: под ним же черновик пишется после восстановления.
+        pub key: String,
         pub text: String,
         /// Файл, из которого черновик вырос, если он был.
         pub path: Option<PathBuf>,
     }
 
     fn dir() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-        Some(base.join("markcraft"))
+        Some(state_dir()?.join("markcraft").join("drafts"))
     }
 
-    fn file() -> Option<PathBuf> {
-        dir().map(|d| d.join("draft"))
+    /// Черновик старого формата (один на процесс): читаем один раз и удаляем.
+    fn legacy_file() -> Option<PathBuf> {
+        Some(state_dir()?.join("markcraft").join("draft"))
     }
 
-    pub fn write(text: &str, path: Option<&Path>) -> io::Result<()> {
-        let Some(file) = file() else { return Ok(()) };
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
+    /// Ключ безымянного окна: уникален в пределах запуска.
+    pub fn untitled_key() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "untitled-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Ключ черновика документа: хэш пути (FNV-1a), чтобы имя файла было
+    /// коротким и без `/`; у безымянного окна — его собственный ключ.
+    pub fn key_for(path: Option<&Path>, untitled: &str) -> String {
+        let Some(path) = path else {
+            return untitled.to_owned();
+        };
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in absolute.as_os_str().as_encoded_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
         }
-        let payload = serde_json::json!({
-            "path": path.map(|p| p.to_string_lossy().into_owned()),
-            "text": text,
-        });
-        fs::write(file, payload.to_string())
+        format!("file-{hash:016x}")
     }
 
-    pub fn take() -> Option<Draft> {
-        let file = file()?;
-        let raw = fs::read_to_string(&file).ok()?;
-        let _ = fs::remove_file(&file);
-        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    fn parse(raw: &str, key: String) -> Option<Draft> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
         Some(Draft {
+            key,
             text: value["text"].as_str()?.to_owned(),
             path: value["path"].as_str().map(PathBuf::from),
         })
     }
 
-    pub fn clear() {
-        if let Some(file) = file() {
-            let _ = fs::remove_file(file);
+    /// Атомарная запись через tmp + rename: падение посреди записи
+    /// не оставит обрезанный JSON.
+    pub fn write(key: &str, text: &str, path: Option<&Path>) -> io::Result<()> {
+        let Some(dir) = dir() else { return Ok(()) };
+        fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("{key}.json"));
+        let payload = serde_json::json!({
+            "path": path.map(|p| p.to_string_lossy().into_owned()),
+            "text": text,
+        });
+        let mut tmp = file.as_os_str().to_owned();
+        tmp.push(".markcraft-tmp");
+        let tmp = PathBuf::from(tmp);
+        fs::write(&tmp, payload.to_string())?;
+        if let Err(e) = fs::rename(&tmp, &file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Все черновики прошлого запуска. Файлы читаются и удаляются сразу,
+    /// чтобы окно получило свой черновик ровно один раз; битый JSON не мешает
+    /// остальным и не остаётся на диске.
+    pub fn take_all() -> Vec<Draft> {
+        let mut drafts = Vec::new();
+        if let Some(dir) = dir()
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let file = entry.path();
+                if file.extension().and_then(|e| e.to_str()) != Some("json") {
+                    // Обрывок tmp от упавшей записи.
+                    if file.to_string_lossy().ends_with(".markcraft-tmp") {
+                        let _ = fs::remove_file(&file);
+                    }
+                    continue;
+                }
+                let key = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let raw = fs::read_to_string(&file).ok();
+                let _ = fs::remove_file(&file);
+                if let Some(draft) = raw.as_deref().and_then(|r| parse(r, key)) {
+                    drafts.push(draft);
+                }
+            }
+        }
+        if let Some(legacy) = legacy_file() {
+            let raw = fs::read_to_string(&legacy).ok();
+            let _ = fs::remove_file(&legacy);
+            if let Some(draft) = raw.as_deref().and_then(|r| parse(r, "legacy".to_owned())) {
+                drafts.push(draft);
+            }
+        }
+        drafts.sort_by(|a, b| a.key.cmp(&b.key));
+        drafts
+    }
+
+    pub fn clear(key: &str) {
+        if let Some(dir) = dir() {
+            let _ = fs::remove_file(dir.join(format!("{key}.json")));
         }
     }
 }
@@ -233,10 +327,7 @@ pub mod geometry {
     use super::*;
 
     fn file() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-        Some(base.join("markcraft").join("window"))
+        Some(state_dir()?.join("markcraft").join("window"))
     }
 
     pub fn read() -> Option<(i32, i32)> {
@@ -328,6 +419,26 @@ mod tests {
     }
 
     #[test]
+    fn classic_mac_cr_stays_cr() {
+        let dir = std::env::temp_dir().join(format!("markcraft-cr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mac.md");
+        let original = b"# Mac\r\rsecond line\r";
+        fs::write(&path, original).unwrap();
+
+        let mut doc = Doc::open(&path).unwrap();
+        assert_eq!(doc.text, "# Mac\n\nsecond line\n");
+        assert_eq!(doc.bytes(), original);
+
+        doc.text.push_str("third\n");
+        doc.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"# Mac\r\rsecond line\rthird\r");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn bom_is_kept() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/bom-utf8.md");
         let doc = Doc::open(&path).unwrap();
@@ -365,20 +476,63 @@ mod tests {
     }
 
     #[test]
-    fn draft_survives_and_is_taken_once() {
+    fn drafts_are_kept_per_window_and_taken_once() {
         // Отдельный XDG_STATE_HOME, чтобы не трогать настоящий черновик.
         let dir = std::env::temp_dir().join(format!("markcraft-draft-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
 
-        draft::write("черновик\nстрока", Some(Path::new("/tmp/a.md"))).unwrap();
-        let taken = draft::take().expect("черновик не прочитался");
-        assert_eq!(taken.text, "черновик\nстрока");
-        assert_eq!(taken.path.as_deref(), Some(Path::new("/tmp/a.md")));
+        let a = draft::key_for(Some(Path::new("/tmp/a.md")), "untitled");
+        let b = draft::key_for(Some(Path::new("/tmp/b.md")), "untitled");
+        let u = draft::key_for(None, "untitled-1-0");
+        assert_ne!(a, b, "разные документы — разные черновики");
+        assert_eq!(u, "untitled-1-0", "безымянное окно живёт под своим ключом");
+
+        draft::write(&a, "черновик A", Some(Path::new("/tmp/a.md"))).unwrap();
+        draft::write(&b, "черновик B", Some(Path::new("/tmp/b.md"))).unwrap();
+        draft::write(&u, "безымянный", None).unwrap();
+
+        // Очистка одного окна не трогает черновики других.
+        draft::clear(&a);
+        let taken = draft::take_all();
+        assert_eq!(taken.len(), 2, "остались два чужих черновика");
+        let b_draft = taken.iter().find(|d| d.key == b).expect("черновик B");
+        assert_eq!(b_draft.text, "черновик B");
+        assert_eq!(b_draft.path.as_deref(), Some(Path::new("/tmp/b.md")));
+        let u_draft = taken.iter().find(|d| d.key == u).expect("безымянный");
+        assert_eq!(u_draft.path, None);
         assert!(
-            draft::take().is_none(),
-            "черновик не должен читаться дважды"
+            draft::take_all().is_empty(),
+            "черновики не должны читаться дважды"
         );
+
+        // После атомарной записи обрывка tmp не остаётся.
+        draft::write(&a, "ещё", Some(Path::new("/tmp/a.md"))).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(dir.join("markcraft/drafts"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().to_string_lossy().ends_with(".markcraft-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp-файл остался после записи");
+        draft::clear(&a);
+
+        // Битый JSON и черновик старого формата не мешают друг другу.
+        fs::write(dir.join("markcraft/drafts/broken.json"), "не json").unwrap();
+        fs::write(dir.join("markcraft/draft"), "тоже не json").unwrap();
+        assert!(draft::take_all().is_empty(), "битые черновики пропускаются");
+        assert!(
+            !dir.join("markcraft/drafts/broken.json").exists()
+                && !dir.join("markcraft/draft").exists(),
+            "битые файлы удаляются"
+        );
+
+        // Старый одиночный черновик читается один раз.
+        let legacy = serde_json::json!({ "path": "/tmp/old.md", "text": "старый" });
+        fs::write(dir.join("markcraft/draft"), legacy.to_string()).unwrap();
+        let old = draft::take_all();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].text, "старый");
+        assert_eq!(old[0].path.as_deref(), Some(Path::new("/tmp/old.md")));
 
         fs::remove_dir_all(&dir).unwrap();
     }

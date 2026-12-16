@@ -88,7 +88,8 @@ import { search, searchKeymap, openSearchPanel } from '@codemirror/search'
 import MarkdownIt from 'markdown-it'
 import { linkHrefAt, opensLinkOn, anchorLine } from './links.js'
 import { findFrontmatter } from './frontmatter.js'
-import { codeBody } from './code-block.js'
+import { codeBody, inVerbatim } from './code-block.js'
+import { imageAllowed } from './images.js'
 import { actionFor } from './hotkeys.js'
 import { nextLinePrefix, toggleWrap, insertLink, existingLink } from './editing.js'
 
@@ -114,8 +115,7 @@ const setPath = (path) => {
 
 /// Счётчики по всему тексту. shortcut: пересчёт на каждую правку; до сотен КБ
 /// это дешевле дебаунса, при больших файлах — считать по таймеру.
-function renderStats(state) {
-  const text = state.doc.toString()
+function renderStats(state, text) {
   const words = text.match(/\S+/g)?.length ?? 0
   const n = (value) => value.toLocaleString(document.documentElement.lang)
   statusStats.textContent =
@@ -174,6 +174,13 @@ class ImageWidget extends WidgetType {
     return other.src === this.src && other.alt === this.alt
   }
   toDOM() {
+    // Сетевые картинки не грузим: редактор не должен ходить в сеть.
+    if (!imageAllowed(this.src)) {
+      const box = document.createElement('span')
+      box.className = 'mc-img-missing'
+      box.textContent = this.alt || this.src
+      return box
+    }
     const img = document.createElement('img')
     img.className = 'mc-img'
     img.alt = this.alt
@@ -691,15 +698,6 @@ const phrases = EditorState.phrases.of({
   close: t('search.close'),
 })
 
-const serviceKeys = [
-  // Ctrl+H открывает ту же панель: замена живёт в ней.
-  { key: 'Mod-h', run: openSearchPanel, scope: 'editor search-panel' },
-  { key: 'Mod-Shift-c', run: copyAsHtml },
-  { key: 'Mod-n', run: () => (send('newWindow'), true) },
-  { key: 'Mod-/', run: () => (send('help'), true) },
-  { key: 'F1', run: () => (send('help'), true) },
-]
-
 // ─── Хоткеи независимо от раскладки ─────────────────────────────────────────
 // На русской раскладке Ctrl+S даёт `event.key === 'ы'`, и совпадения с 's' нет.
 // Поэтому служебные сочетания разбираем по `event.code` — это физическая
@@ -763,6 +761,9 @@ const continueList = (view) => {
   const { state } = view
   const range = state.selection.main
   if (!range.empty) return false
+  // В блоке кода и шапке файла строка — простой текст: Enter не продолжает
+  // список и не выходит из него.
+  if (inVerbatim(state, range.head, findFrontmatter(state.doc))) return false
   const line = state.doc.lineAt(range.head)
   const rule = nextLinePrefix(line.text)
   if (!rule) return false
@@ -826,16 +827,7 @@ const makeLink = (view) => {
   return true
 }
 
-const editingKeys = [
-  { key: 'Enter', run: continueList },
-  { key: 'Mod-b', run: wrap('**') },
-  { key: 'Mod-i', run: wrap('*') },
-  { key: 'Mod-Shift-x', run: wrap('~~') },
-  { key: 'Mod-k', run: makeLink },
-]
-
 // ─── Редактор ───────────────────────────────────────────────────────────────
-
 const view = new EditorView({
   parent: document.getElementById('editor'),
   state: EditorState.create({
@@ -851,18 +843,18 @@ const view = new EditorView({
       phrases,
       search({ top: true }),
       keymap.of([
-        ...serviceKeys,
+        { key: 'Enter', run: continueList },
         ...searchKeymap,
-        ...editingKeys,
         ...defaultKeymap,
         ...historyKeymap,
         indentWithTab,
       ]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return
-        renderStats(update.state)
+        const text = update.state.doc.toString()
+        renderStats(update.state, text)
         if (window.mc.quiet) return
-        send('dirty', { text: update.state.doc.toString() })
+        send('dirty', { text })
       }),
       EditorView.domEventHandlers({
         // Ctrl+колесо меняет размер текста, как в браузере.
@@ -935,7 +927,10 @@ window.mc = {
     view.focus()
   },
   insert({ text }) {
-    view.dispatch(view.state.replaceSelection(text), { scrollIntoView: true, userEvent: 'input' })
+    // Буфер обмена под GTK приносит CRLF (а старые программы — CR):
+    // в документе перевод строки только один — \n.
+    const clean = text.replace(/\r\n?/g, '\n')
+    view.dispatch(view.state.replaceSelection(clean), { scrollIntoView: true, userEvent: 'input' })
   },
   /// Только путь: Save As и выбор имени не должны трогать текст и курсор.
   path(path) {
@@ -954,7 +949,7 @@ window.mc = {
 }
 
 view.focus()
-renderStats(view.state)
+renderStats(view.state, view.state.doc.toString())
 
 // Одно активное выделение на приложение: при потере фокуса окна снимаем
 // выделение, чтобы старое не мешало выделять в другом окне.

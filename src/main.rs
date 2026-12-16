@@ -38,6 +38,9 @@ type OpenFiles = Rc<RefCell<Vec<(PathBuf, ApplicationWindow)>>>;
 
 struct App {
     window: ApplicationWindow,
+    /// Окно уничтожено. Флаг ставят в connect_destroy, читают таймеры и реестр:
+    /// замыкания на WebView держат App живым и после закрытия окна.
+    alive: Cell<bool>,
     webview: WebView,
     doc: RefCell<Doc>,
     dirty: Cell<bool>,
@@ -52,8 +55,11 @@ struct App {
     asking: Cell<bool>,
     /// Файл изменился снаружи и пользователь ещё не решил, что делать.
     conflict: Cell<bool>,
-    /// Про удаление файла уже спросили: второй раз за сессию не спрашиваем.
-    gone_reported: Cell<bool>,
+    /// Файл больше не пишем сами: удалён снаружи или не читается (например,
+    /// не UTF-8). Автосейв ждёт явного Ctrl+S, повторно не спрашиваем.
+    detached: Cell<bool>,
+    /// Ключ черновика безымянного окна; у документа с путём ключ — от пути.
+    draft_key: RefCell<String>,
     /// Что показать, когда страница догрузилась: черновик важнее файла из argv.
     restore: RefCell<Option<draft::Draft>>,
     initial: Option<PathBuf>,
@@ -150,6 +156,11 @@ impl App {
 
     /// Реестр «путь → окно» должен совпадать с тем, что реально открыто.
     fn remember_path(&self, path: &Path) {
+        // Мёртвое окно в реестре — мина: следующий `open` вызовет на нём
+        // present(), и GTK упадёт в g_menu_model_get_n_items(NULL).
+        if !self.alive.get() {
+            return;
+        }
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut open = self.open_files.borrow_mut();
         open.retain(|(_, window)| window != &self.window);
@@ -157,11 +168,26 @@ impl App {
         open.push((key, self.window.clone()));
     }
 
-    /// Новый путь документа: реестр окон и статусбар.
+    /// Новый путь документа: реестр окон и статусбар. Черновик прежнего
+    /// ключа (безымянное окно или старый файл) больше не нужен.
     fn adopt_path(&self, path: PathBuf) {
+        let old_key = self.draft_key();
         self.doc.borrow_mut().set_path(path.clone());
         self.remember_path(&path);
         self.refresh_path();
+        draft::clear(&old_key);
+    }
+
+    /// Ключ черновика этого окна: путь документа или ключ безымянного окна.
+    fn draft_key(&self) -> String {
+        draft::key_for(self.doc.borrow().path(), &self.draft_key.borrow())
+    }
+
+    /// Пишет черновик только своего окна.
+    fn write_draft(&self) {
+        let doc = self.doc.borrow();
+        let key = draft::key_for(doc.path(), &self.draft_key.borrow());
+        let _ = draft::write(&key, &doc.text, doc.path());
     }
 
     /// Ctrl+клик: относительный файл — в MarkCraft, остальное — системе.
@@ -189,7 +215,7 @@ impl App {
                     window.present();
                     return;
                 }
-                build_window(&self.app, Some(key), &self.open_files);
+                build_window(&self.app, Some(key), &self.open_files, None);
             }
             Link::Open(path) => {
                 let uri = gtk::gio::File::for_path(&path).uri();
@@ -243,7 +269,12 @@ impl App {
         let later = self.clone();
         gtk::glib::timeout_add_local_once(DRAFT_EVERY, move || {
             later.draft_pending.set(false);
-            let _ = draft::write(&later.doc.borrow().text, later.doc.borrow().path());
+            // Закрытое окно не оставляет черновик: иначе следующий запуск
+            // предложит восстановить текст, который пользователь уже закрыл.
+            if !later.alive.get() {
+                return;
+            }
+            later.write_draft();
         });
     }
 
@@ -255,7 +286,12 @@ impl App {
         let later = self.clone();
         gtk::glib::timeout_add_local_once(AUTOSAVE, move || {
             later.pending.set(false);
-            let _ = draft::write(&later.doc.borrow().text, later.doc.borrow().path());
+            // Окно уже закрыто (а Rc держит его живым до конца процесса):
+            // писать в файл после ответа «не сохранять» нельзя.
+            if !later.alive.get() {
+                return;
+            }
+            later.write_draft();
             // shortcut: автосейв в файл только для документа с путём и не восстановленного;
             // watcher внешних изменений — S1b.
             // Условие в отдельную переменную: RefCell-borrow в `if` живёт до конца ветки
@@ -265,9 +301,16 @@ impl App {
                 && !later.recovered.get()
                 && !later.asking.get()
                 && !later.conflict.get()
-                && !later.gone_reported.get()
+                && !later.detached.get()
             {
-                later.write(false);
+                // Чужая запись между тиками watcher'а: не затираем молча,
+                // отдаём решение check_disk (спросить или перечитать).
+                let same = matches!(later.doc.borrow().disk_state(), Disk::Same);
+                if same {
+                    later.write(false);
+                } else {
+                    later.check_disk();
+                }
             }
         });
     }
@@ -299,9 +342,9 @@ impl App {
             }
             return false;
         }
-        draft::clear();
+        draft::clear(&self.draft_key());
         self.recovered.set(false);
-        self.gone_reported.set(false);
+        self.detached.set(false);
         self.dirty.set(false);
         self.refresh_title();
         true
@@ -315,9 +358,12 @@ impl App {
         self.save();
     }
 
-    fn load(&self, path: &Path) {
+    /// Возвращает false, если файл не прочитался (ошибка уже показана):
+    /// watcher'у это нужно, чтобы не повторять попытку каждые 700 мс.
+    fn load(&self, path: &Path) -> bool {
         match Doc::open(path) {
             Ok(doc) => {
+                let old_key = self.draft_key();
                 let same_dir = self
                     .doc
                     .borrow()
@@ -326,20 +372,38 @@ impl App {
                     == path.parent().map(|d| d.to_path_buf());
                 *self.doc.borrow_mut() = doc;
                 self.remember_path(path);
-                self.gone_reported.set(false);
+                self.detached.set(false);
                 // Всё, что было в редакторе, заменено диском: несохранённого нет,
                 // и черновик от прежнего буфера больше не нужен.
                 self.dirty.set(false);
                 self.recovered.set(false);
-                draft::clear();
+                draft::clear(&old_key);
                 if same_dir {
                     self.push();
                 } else {
                     // Картинки резолвятся от папки документа: другая папка — другая база.
                     self.reload_page();
                 }
+                true
             }
-            Err(e) => error(&self.window, &format!("{}: {e}", path.display())),
+            Err(e) => {
+                error(&self.window, &format!("{}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Перечитывает файл с диска и гасит watcher на время диалога ошибки:
+    /// модальный диалог крутит вложенный цикл событий, и без флага следующий
+    /// тик открыл бы второй диалог поверх первого. Если файл не читается
+    /// (не UTF-8, нет прав), отцепляемся до явного Ctrl+S.
+    fn reload_from_disk(&self, path: &Path) {
+        self.conflict.set(true);
+        let ok = self.load(path);
+        self.conflict.set(false);
+        if !ok {
+            self.detached.set(true);
+            self.doc.borrow_mut().accept_disk();
         }
     }
 
@@ -349,7 +413,7 @@ impl App {
             .doc
             .borrow()
             .path()
-            .and_then(|p| p.parent().map(|d| format!("file://{}/", d.display())));
+            .and_then(|p| p.parent().map(base_uri));
         self.webview.load_html(&page_html(), base.as_deref());
     }
 
@@ -368,7 +432,7 @@ impl App {
 
     /// Ctrl+N: новое пустое окно в этом же процессе.
     fn new_window(&self) {
-        build_window(&self.app, None, &self.open_files);
+        build_window(&self.app, None, &self.open_files, None);
     }
 
     fn open_dialog(&self) {
@@ -384,11 +448,14 @@ impl App {
     /// событий, поэтому таймер продолжает тикать — флаги conflict/asking гасят его.
     fn watch_disk(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        gtk::glib::timeout_add_local(WATCH_EVERY, move || {
-            if let Some(app) = weak.upgrade() {
+        gtk::glib::timeout_add_local(WATCH_EVERY, move || match weak.upgrade() {
+            Some(app) if app.alive.get() => {
                 app.check_disk();
+                gtk::glib::ControlFlow::Continue
             }
-            gtk::glib::ControlFlow::Continue
+            // Окно закрыто: снимаем источник, иначе он тикает до конца процесса
+            // и перечитывает файлы в мёртвый App.
+            _ => gtk::glib::ControlFlow::Break,
         });
     }
 
@@ -401,7 +468,7 @@ impl App {
         }
         let state = self.doc.borrow().disk_state();
         match state {
-            Disk::Same => self.gone_reported.set(false),
+            Disk::Same => self.detached.set(false),
             Disk::Modified => {
                 // Без своих правок терять нечего: молча берём версию с диска.
                 // Спрашивать вредно — «оставить моё» оставило бы в буфере
@@ -411,12 +478,12 @@ impl App {
                 } else {
                     let path = self.doc.borrow().path().map(Path::to_path_buf);
                     if let Some(path) = path {
-                        self.load(&path);
+                        self.reload_from_disk(&path);
                     }
                 }
             }
             Disk::Gone => {
-                if !self.gone_reported.get() {
+                if !self.detached.get() {
                     self.resolve_external(true);
                 }
             }
@@ -446,12 +513,14 @@ impl App {
         if reload {
             if gone {
                 // Перечитывать нечего: возвращаем файл из того, что в редакторе.
-                self.gone_reported.set(false);
+                // Пока запись не удалась, про удаление повторно не спрашиваем;
+                // write() сбросит detached, когда файл действительно создан.
+                self.detached.set(true);
                 self.write(true);
             } else {
                 let path = self.doc.borrow().path().map(Path::to_path_buf);
                 if let Some(path) = path {
-                    self.load(&path);
+                    self.reload_from_disk(&path);
                 }
             }
         } else {
@@ -461,7 +530,7 @@ impl App {
             // «оставить моё» осталось бы только в памяти.
             self.doc.borrow_mut().accept_disk();
             // Удалённый файл не пересоздаём молча: автосейв ждёт явного Ctrl+S.
-            self.gone_reported.set(gone);
+            self.detached.set(gone);
             if self.dirty.get() && !gone {
                 self.schedule_save();
             }
@@ -471,7 +540,7 @@ impl App {
     /// Спрашивает про несохранённое. false — пользователь передумал.
     fn maybe_save(&self) -> bool {
         if !self.dirty.get() {
-            draft::clear();
+            draft::clear(&self.draft_key());
             return true;
         }
         self.asking.set(true);
@@ -482,7 +551,7 @@ impl App {
             // «Не сохранять» значит и «не восстанавливать»: иначе выброшенный
             // текст всплывёт при следующем запуске.
             ResponseType::No => {
-                draft::clear();
+                draft::clear(&self.draft_key());
                 true
             }
             _ => false,
@@ -504,6 +573,38 @@ enum Link {
     External,
 }
 
+/// Процент-кодирование markdown-ссылки: `My%20Doc.md` → `My Doc.md`.
+/// None — декодировать нечего или результат не UTF-8; тогда путь остаётся как есть.
+fn percent_decode(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut decoded = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            decoded = true;
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !decoded {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Куда ведёт Ctrl+клик: локальный файл, отсутствующий файл или внешний адрес.
 fn link_target(base: Option<&Path>, href: &str) -> Link {
     let raw = href.split('#').next().unwrap_or_default();
@@ -514,6 +615,8 @@ fn link_target(base: Option<&Path>, href: &str) -> Link {
     {
         return Link::External;
     }
+    let decoded = percent_decode(raw);
+    let raw = decoded.as_deref().unwrap_or(raw);
     let path = Path::new(raw);
     let path = if path.is_absolute() {
         path.to_path_buf()
@@ -529,24 +632,46 @@ fn link_target(base: Option<&Path>, href: &str) -> Link {
     }
 }
 
+/// Расширения, которые MarkCraft открывает как текст. Один список на `is_doc`
+/// и на фильтр диалога, чтобы они не разъехались.
+const DOC_EXTENSIONS: [&str; 3] = ["md", "markdown", "txt"];
+
 fn is_doc(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+        .is_some_and(|ext| DOC_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 fn choose(parent: &ApplicationWindow, action: FileChooserAction, title: &str) -> Option<PathBuf> {
     let native = FileChooserNative::new(Some(title), Some(parent), action, None, None);
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("Markdown"));
-    for pattern in ["*.md", "*.markdown", "*.txt"] {
+    // GtkFileFilter сравнивает шаблоны с учётом регистра: NOTES.MD без
+    // верхнего регистра не показать. Плюс «Все файлы», чтобы открывался
+    // любой текст без расширения.
+    for pattern in ["*.md", "*.markdown", "*.txt", "*.MD", "*.MARKDOWN", "*.TXT"] {
         filter.add_pattern(pattern);
     }
     native.add_filter(filter);
+    let all = gtk::FileFilter::new();
+    all.set_name(Some(t("file.all")));
+    all.add_pattern("*");
+    native.add_filter(all);
     if native.run() == ResponseType::Accept {
         native.file().and_then(|f| f.path())
     } else {
         None
+    }
+}
+
+/// База для относительных картинок: URI каталога с завершающим `/`.
+/// `file://{path}` ломается на `#`, `?` и `%` в имени каталога.
+fn base_uri(dir: &Path) -> String {
+    let uri = gtk::gio::File::for_path(dir).uri().to_string();
+    if uri.ends_with('/') {
+        uri
+    } else {
+        format!("{uri}/")
     }
 }
 
@@ -640,7 +765,12 @@ fn error(parent: &ApplicationWindow, text: &str) {
     dialog.close();
 }
 
-fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFiles) {
+fn build_window(
+    app: &Application,
+    initial: Option<PathBuf>,
+    open_files: &OpenFiles,
+    restore: Option<draft::Draft>,
+) {
     let (width, height) = geometry::read().unwrap_or((980, 760));
     let window = ApplicationWindow::builder()
         .application(app)
@@ -657,6 +787,13 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
 
     let webview = WebView::builder().user_content_manager(&manager).build();
 
+    // Безымянный черновик после восстановления продолжает жить под своим
+    // прежним ключом, чтобы не плодить файлы.
+    let draft_key = match &restore {
+        Some(draft) if draft.path.is_none() => draft.key.clone(),
+        _ => draft::untitled_key(),
+    };
+
     let state = Rc::new(App {
         window: window.clone(),
         webview: webview.clone(),
@@ -666,20 +803,30 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
         recovered: Cell::new(false),
         asking: Cell::new(false),
         conflict: Cell::new(false),
-        gone_reported: Cell::new(false),
+        detached: Cell::new(false),
         draft_pending: Cell::new(false),
-        restore: RefCell::new(draft::take()),
+        draft_key: RefCell::new(draft_key),
+        restore: RefCell::new(restore),
         initial,
+        alive: Cell::new(true),
         theme: RefCell::new(Theme::load()),
         monitors: RefCell::new(Vec::new()),
         app: app.clone(),
         open_files: open_files.clone(),
     });
 
+    // Сигналы GTK держат слот, а не Rc<App>: иначе App держит окно и WebView,
+    // WebView держит замыкание, замыкание держит App — и закрытое окно
+    // остаётся в памяти до выхода из процесса. connect_destroy обнуляет слот.
+    let slot: Rc<RefCell<Option<Rc<App>>>> = Rc::new(RefCell::new(Some(state.clone())));
+
     theme::apply_gtk(&state.theme.borrow());
 
-    let sender = state.clone();
+    let sender = slot.clone();
     manager.connect_script_message_received(Some("ipc"), move |_, result| {
+        let Some(sender) = sender.borrow().clone() else {
+            return;
+        };
         let Some(value) = result.js_value() else {
             return;
         };
@@ -740,16 +887,21 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
         }
     });
 
-    let painter = state.clone();
+    let painter = slot.clone();
     webview.connect_load_changed(move |_, event| {
-        if event == LoadEvent::Finished {
-            painter.start();
+        if event == LoadEvent::Finished
+            && let Some(app) = painter.borrow().clone()
+        {
+            app.start();
         }
     });
 
-    let closer = state.clone();
+    let closer = slot.clone();
     window.connect_delete_event(move |window, _| {
-        if !closer.maybe_save() {
+        let Some(app) = closer.borrow().clone() else {
+            return gtk::glib::Propagation::Proceed;
+        };
+        if !app.maybe_save() {
             return gtk::glib::Propagation::Stop;
         }
         let (width, height) = window.size();
@@ -763,7 +915,9 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
     // иначе монитор держит состояние, которое держит монитор.
     let repaint = Rc::downgrade(&state);
     *state.monitors.borrow_mut() = theme::watch(move || {
-        if let Some(app) = repaint.upgrade() {
+        if let Some(app) = repaint.upgrade()
+            && app.alive.get()
+        {
             app.reload_theme();
         }
     });
@@ -774,14 +928,13 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
         .doc
         .borrow()
         .path()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .and_then(|p| p.parent().map(base_uri))
         .or_else(|| {
             state
                 .initial
                 .as_ref()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        })
-        .map(|d| format!("file://{}/", d.display()));
+                .and_then(|p| p.parent().map(base_uri))
+        });
 
     // `initial` уже переехал в состояние; для реестра берём путь оттуда.
     if let Some(path) = state.initial.clone() {
@@ -789,10 +942,16 @@ fn build_window(app: &Application, initial: Option<PathBuf>, open_files: &OpenFi
         open_files.borrow_mut().push((key, window.clone()));
     }
 
-    // Закрытое окно не должно оставаться в реестре: иначе повторное открытие
-    // того же файла попытается поднять мёртвое окно.
+    // Закрытое окно не должно оставаться в реестре и в памяти: слот
+    // обнуляется, мониторы снимаются, App освобождается.
     let registry = open_files.clone();
+    let live = slot.clone();
     window.connect_destroy(move |window| {
+        if let Some(app) = live.borrow().clone() {
+            app.alive.set(false);
+            app.monitors.borrow_mut().clear();
+        }
+        *live.borrow_mut() = None;
         registry.borrow_mut().retain(|(_, w)| w != window);
     });
 
@@ -837,11 +996,26 @@ fn main() {
         .build();
 
     let open_files: OpenFiles = Rc::new(RefCell::new(Vec::new()));
+    // Черновики прошлого запуска разбираются один раз: каждое окно берёт свой,
+    // иначе второе окно забирает текст первого, а первое остаётся ни с чем.
+    let leftover: Rc<RefCell<Vec<draft::Draft>>> = Rc::new(RefCell::new(draft::take_all()));
 
     let registry = open_files.clone();
-    app.connect_activate(move |app| build_window(app, None, &registry));
+    let pending = leftover.clone();
+    app.connect_activate(move |app| {
+        let drafts = std::mem::take(&mut *pending.borrow_mut());
+        if drafts.is_empty() {
+            build_window(app, None, &registry, None);
+            return;
+        }
+        // Сколько было окон перед падением — столько и восстанавливаем.
+        for draft in drafts {
+            build_window(app, None, &registry, Some(draft));
+        }
+    });
 
     let registry = open_files.clone();
+    let pending = leftover.clone();
     app.connect_open(move |app, files, _| {
         for file in files {
             let Some(path) = file.path() else { continue };
@@ -858,7 +1032,13 @@ fn main() {
                 continue;
             }
 
-            build_window(app, Some(path), &registry);
+            let draft = take_draft_for(&pending, &key);
+            build_window(app, Some(path), &registry, draft);
+        }
+        // Черновики других документов не теряем: каждый получает своё окно.
+        let rest = std::mem::take(&mut *pending.borrow_mut());
+        for draft in rest {
+            build_window(app, None, &registry, Some(draft));
         }
     });
 
@@ -869,10 +1049,62 @@ fn main() {
     app.run_with_args(&argv);
 }
 
+/// Черновик, сохранённый для этого файла. Остальные ждут своего окна.
+fn take_draft_for(pending: &Rc<RefCell<Vec<draft::Draft>>>, key: &Path) -> Option<draft::Draft> {
+    let mut pending = pending.borrow_mut();
+    let index = pending.iter().position(|d| {
+        d.path
+            .as_ref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .as_deref()
+            == Some(key)
+    })?;
+    Some(pending.remove(index))
+}
+
 #[cfg(test)]
 mod link_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn base_uri_escapes_special_characters() {
+        // `#` в имени каталога обрезал бы относительные картинки фрагментом.
+        assert_eq!(
+            base_uri(Path::new("/home/u/C# notes")),
+            "file:///home/u/C%23%20notes/"
+        );
+        assert_eq!(base_uri(Path::new("/")), "file:///");
+    }
+
+    #[test]
+    fn links_from_markdown_may_be_percent_encoded() {
+        let dir = std::env::temp_dir().join(format!("markcraft-link-pct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("My Doc.md"), "# doc\n").unwrap();
+        fs::write(dir.join("C#.md"), "# sharp\n").unwrap();
+        fs::write(dir.join("100%.md"), "# percent\n").unwrap();
+
+        match link_target(Some(&dir), "My%20Doc.md") {
+            Link::Open(path) => assert_eq!(path, dir.join("My Doc.md")),
+            _ => panic!("%20 не превратился в пробел"),
+        }
+        assert!(matches!(link_target(Some(&dir), "C%23.md"), Link::Open(_)));
+        assert!(matches!(
+            link_target(Some(&dir), "100%25.md"),
+            Link::Open(_)
+        ));
+        // Некорректное кодирование и не-UTF-8 не ломают путь: ищем как есть.
+        assert_eq!(percent_decode("a%zzb"), None);
+        assert_eq!(percent_decode("a%D0b"), None);
+        assert!(matches!(
+            link_target(Some(&dir), "a%zzb.md"),
+            Link::Missing(_)
+        ));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn relative_links_resolve_against_the_document() {

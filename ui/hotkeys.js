@@ -5,6 +5,8 @@
 /// Возвращает имя действия или null. Ничего не делает и ничего не знает
 /// про редактор: поэтому проверяется тестом без окна.
 export function actionFor(event) {
+  // F1 — не модификаторная клавиша: справка открывается и без Ctrl.
+  if (event.code === 'F1' || event.key === 'F1') return 'help'
   if (!event.ctrlKey && !event.metaKey) return null
 
   // Сначала физическая клавиша: на русской раскладке Ctrl+S даёт key='ы',

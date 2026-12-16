@@ -55,6 +55,11 @@ test('справка', () => {
   expect(key('Slash', { ctrlKey: true })).toBe('help')
 })
 
+test('F1 открывает справку без Ctrl и Shift', () => {
+  expect(actionFor({ code: 'F1', key: 'F1' })).toBe('help')
+  expect(actionFor({ code: '', key: 'F1' })).toBe('help')
+})
+
 test('без Ctrl или Meta ничего не срабатывает', () => {
   expect(actionFor({ code: 'KeyS', key: 's' })).toBeNull()
   expect(actionFor({ code: 'KeyB', key: 'b', shiftKey: true })).toBeNull()

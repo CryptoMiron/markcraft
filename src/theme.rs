@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -45,10 +46,7 @@ impl Default for Theme {
 }
 
 fn theme_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("omarchy/current/theme"))
+    Some(crate::doc::state_dir()?.join("omarchy/current/theme"))
 }
 
 /// Минимальный разбор `colors.toml`: `key = "value"`, комментарии и секции
@@ -63,7 +61,16 @@ fn parse_colors(text: &str) -> std::collections::HashMap<String, String> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        let value = value.trim();
+        // Значение в кавычках: берём до закрывающей кавычки, чтобы `#` из
+        // значения и хвостовой комментарий `# ...` не путались.
+        let value = if let Some(rest) = value.strip_prefix('"') {
+            rest.split('"').next().unwrap_or_default()
+        } else if let Some(rest) = value.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or_default()
+        } else {
+            value.split('#').next().unwrap_or_default().trim()
+        };
         if !value.is_empty() {
             map.insert(key.trim().to_owned(), value.to_owned());
         }
@@ -347,10 +354,7 @@ pub fn apply_gtk(theme: &Theme) {
 }
 
 fn zoom_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("markcraft").join("zoom"))
+    Some(crate::doc::state_dir()?.join("markcraft").join("zoom"))
 }
 
 fn read_zoom() -> f64 {
@@ -373,7 +377,14 @@ fn write_zoom(zoom: f64) -> std::io::Result<()> {
 
 /// `org.gnome.desktop.interface text-scaling-factor` через портал настроек.
 /// Портал может отсутствовать или молчать — тогда 1.0.
+/// shortcut: масштаб читается один раз за запуск, смена на лету не
+/// подхватывается; при необходимости — перечитывать по SettingChanged.
 fn read_text_scale() -> f64 {
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    *SCALE.get_or_init(read_text_scale_once)
+}
+
+fn read_text_scale_once() -> f64 {
     let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
         return 1.0;
     };
@@ -410,10 +421,7 @@ fn read_text_scale() -> f64 {
 /// Следит за каталогом темы: Omarchy меняет симлинк `current`, поэтому
 /// смотреть надо на `current`, а не на сам `colors.toml`.
 pub fn watch<F: Fn() + Clone + 'static>(on_change: F) -> Vec<gio::FileMonitor> {
-    let Some(base) = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-    else {
+    let Some(base) = crate::doc::state_dir() else {
         return Vec::new();
     };
 
@@ -532,6 +540,17 @@ bright_foreground = "#c0caf5"
         assert_eq!(theme.background, before.background);
         assert_eq!(theme.accent, before.accent);
         assert_eq!(theme.foreground, before.foreground);
+    }
+
+    #[test]
+    fn inline_comments_do_not_break_values() {
+        let mut theme = Theme::default();
+        theme.apply_colors(
+            "background = \"#1a1b26\" # тёмный\naccent = '#7aa2f7' # синий\nmode = dark # режим\n",
+        );
+        assert_eq!(theme.background, "#1a1b26");
+        assert_eq!(theme.accent, "#7aa2f7");
+        assert!(theme.dark);
     }
 
     #[test]

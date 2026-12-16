@@ -9,6 +9,7 @@
   "common.keep_mine": "_Keep mine",
   "file.open": "Open",
   "file.save_as": "Save as",
+  "file.all": "All files",
   "file.untitled": "Untitled",
   "error.save": "Could not save: {error}. Ctrl+Shift+S — save under another name.",
   "error.utf8": "file is not UTF-8",
